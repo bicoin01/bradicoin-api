@@ -56,7 +56,6 @@ router.post(
             throw new AppError('address e publicKey são obrigatórios', 400);
         }
 
-        // Chama a função do wallet.js (que valida + registra)
         const result = await wallet.registerWallet({
             address,
             publicKey,
@@ -64,11 +63,22 @@ router.post(
             username: req.user.username
         });
 
-        // Vincula a carteira ao usuário
         await User.findByIdAndUpdate(
             req.user._id,
             { walletAddress: result.address }
         );
+
+        // ✅ NOVO: emite o contador atualizado para TODOS os clientes conectados
+        try {
+            const io = req.app.get('io');
+            if (io) {
+                const count = await WalletModel.countDocuments({});
+                io.emit('walletCountUpdated', { count });
+            }
+        } catch (err) {
+            // Não deixa o emit quebrar a resposta (é só um "nice to have")
+            console.error('Erro ao emitir walletCountUpdated:', err.message);
+        }
 
         res.status(201).json({
             success: true,
