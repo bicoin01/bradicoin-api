@@ -1052,6 +1052,14 @@ io.on('connection', async (socket) => {
         logger.error('Erro ao enviar init WS:', error);
     }
 
+    // ✅ NOVO: envia o contador de carteiras ao conectar
+    try {
+        const count = await WalletModel.countDocuments({});
+        socket.emit('walletCountUpdated', { count });
+    } catch (err) {
+        logger.error('Erro ao enviar walletCountUpdated:', err);
+    }
+
     socket.on('disconnect', () => {
         const left = (wsByIp.get(ip) || 1) - 1;
         if (left <= 0) wsByIp.delete(ip);
