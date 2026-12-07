@@ -256,6 +256,8 @@ const io = socketIo(server, {
     }
 });
 
+app.set('io', io);
+
 io.use(async (socket, next) => {
     try {
         const token = socket.handshake.auth?.token;
@@ -411,6 +413,19 @@ app.get('/health', (req, res) => {
         uptime: Math.floor(process.uptime())
     });
 });
+
+// ============================================
+// 📊 CONTADOR GLOBAL DE CARTEIRAS
+// ============================================
+app.get('/api/v1/wallets/count', asyncHandler(async (req, res) => {
+    try {
+        const count = await WalletModel.countDocuments({});
+        res.json({ success: true, count });
+    } catch (err) {
+        logger.error('Erro ao buscar contador de carteiras:', err);
+        res.json({ success: true, count: 0 });
+    }
+}));
 
 app.get('/health/detailed', asyncHandler(async (req, res) => {
     const info = await blockchain.getChainInfo();
