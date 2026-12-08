@@ -1,19 +1,14 @@
 // server.js
 // ============================================
-// BradiChain - Servidor Principal (v4.3)
+// BradiChain - Servidor Principal (v4.4)
 // ============================================
-// v4.3 — revisão de segurança e estabilidade:
-//   [1] /api/validator/* usa o módulo validator.js real (antes usava um model
-//       inexistente e devolvia sucesso falso com uptime/comissão inventados)
-//   [2] Todas as rotas /api/v1/admin/* exigem admin em um único ponto
-//   [3] Validação de entrada (números, endereços, limit/offset) em todas as rotas
-//   [4] Cache com deduplicação (sem "estouro" no Mongo quando o cache expira)
-//   [5] Limite de conexões WebSocket por IP e de tamanho de mensagem
-//   [6] Rate limit de login/registro e do /buy; GET não conta no txLimiter
-//   [7] Checkpoint sem duplicar; timers limpos no shutdown; shutdown idempotente
-//   [8] /health/defense só para admin; /health/detailed sem versão/ambiente em produção
-//   [9] BUY_MASTER_SEED validado ANTES de montar as rotas de /buy
-//   [10] validator.initialize() agora é chamado no boot
+// v4.4 — Developer API plugada:
+//   [1] routes/developerApi + controllers/developerController importados
+//   [2] /api/v1/apps        → registro e listagem de apps
+//   [3] /api/v1/payments    → cobranças (createPayment / getPayment)
+//   [4] /api/v1/admin/apps  → rotate / revoke / list (herda admin auth)
+//   [5] /api/docs           → Swagger UI
+//   [6] CSP do helmet desativado (Swagger/CDN funcionam)
 // ============================================
 
 require('dotenv').config();
@@ -117,6 +112,10 @@ const governanceRoutes = require('./routes/governance');
 const atomicSwapRoutes = require('./routes/atomicSwap');
 const atomicSwap = require('./atomic-swap');
 
+// 🔑 Developer API (novas rotas para devs e lojas)
+const developerApiRoutes = require('./routes/developerApi');
+const developerController = require('./controllers/developerController');
+
 // 💰 Motor de preço dinâmico
 const priceEngine = require('./priceEngine');
 
@@ -148,7 +147,6 @@ function intParam(value, def, min, max) {
     return Math.min(Math.max(n, min), max);
 }
 
-// Aceita string ou número e devolve string canônica (ou lança 400)
 function amountString(value, label = 'Amount') {
     const str = typeof value === 'number' && Number.isFinite(value)
         ? value.toFixed(8)
@@ -159,8 +157,6 @@ function amountString(value, label = 'Amount') {
     return str.trim();
 }
 
-// Cache com deduplicação: se 10 requisições chegam com o cache vencido,
-// só uma consulta ao Mongo é feita.
 const _cache = new Map();
 const _inflight = new Map();
 
@@ -204,7 +200,6 @@ function calcAvgBlockTimeSeconds(blocks) {
 // ============================================
 const app = express();
 const server = http.createServer(app);
-// Evita 502 intermitente atrás de proxy/balanceador (Render, Nginx, etc.)
 server.keepAliveTimeout = 65_000;
 server.headersTimeout = 66_000;
 
@@ -239,10 +234,10 @@ app.set('timestamps', timestampService);
 app.set('atomicSwap', atomicSwap);
 
 // ============================================
-// SOCKET.IO (com auth e limites)
+// SOCKET.IO
 // ============================================
 const io = socketIo(server, {
-    maxHttpBufferSize: 1e5,        // 100 KB por mensagem
+    maxHttpBufferSize: 1e5,
     pingTimeout: 20_000,
     cors: {
         origin: ALLOWED_ORIGINS,
@@ -293,23 +288,10 @@ io.use(async (socket, next) => {
 // ============================================
 app.set('trust proxy', Number.parseInt(process.env.TRUST_PROXY_HOPS, 10) || 1);
 
+// ⚠️ CSP desativado para permitir Swagger UI + CDN (Chart.js, Socket.IO, fonts).
+// O resto das proteções do helmet continua ativo.
 app.use(helmet({
-    contentSecurityPolicy: {
-        directives: {
-            defaultSrc: ["'self'"],
-            scriptSrc: ["'self'"],
-            styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
-            fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
-            imgSrc: ["'self'", 'data:', 'blob:'],
-            connectSrc: ["'self'", 'wss:', 'https:'],
-            objectSrc: ["'none'"],
-            mediaSrc: ["'self'"],
-            frameAncestors: ["'none'"],
-            baseUri: ["'self'"],
-            formAction: ["'self'"],
-            ...(IS_PROD ? { upgradeInsecureRequests: [] } : {})
-        }
-    },
+    contentSecurityPolicy: false,
     crossOriginEmbedderPolicy: false,
     crossOriginResourcePolicy: { policy: 'cross-origin' },
     hsts: IS_PROD
@@ -339,7 +321,7 @@ app.use(express.json({ limit: '1mb', strict: true }));
 app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 
 // ============================================
-// LOGGER SANITIZADO (não loga query string)
+// LOGGER SANITIZADO
 // ============================================
 function sanitizePathForLog(req) {
     const fullPath = req.originalUrl || req.url || '';
@@ -370,7 +352,6 @@ const generalLimiter = rateLimit({
     message: { success: false, error: 'Muitas requisições. Tente novamente em alguns minutos.' }
 });
 
-// Login/registro/recuperação: conta só tentativas que falharam (anti força bruta)
 const authLimiter = rateLimit({
     ...limiterBase,
     windowMs: 15 * 60 * 1000,
@@ -404,6 +385,47 @@ const buyLimiter = rateLimit({
 app.use('/api', generalLimiter);
 
 // ============================================
+// 📚 SWAGGER — /api/docs
+// ============================================
+try {
+    const swaggerUi = require('swagger-ui-express');
+    const swaggerJsdoc = require('swagger-jsdoc');
+
+    const swaggerSpec = swaggerJsdoc({
+        definition: {
+            openapi: '3.0.0',
+            info: {
+                title: 'Bradicoin API',
+                version: '4.4.0',
+                description: 'API pública da BradiChain — wallets, pagamentos, developers, governance'
+            },
+            servers: [{ url: APP_URL }],
+            components: {
+                securitySchemes: {
+                    ApiKeyAuth: {
+                        type: 'http',
+                        scheme: 'bearer',
+                        bearerFormat: 'pk_live_...'
+                    }
+                }
+            },
+            tags: [
+                { name: 'Developer', description: 'Apps e API keys' },
+                { name: 'Payments',  description: 'Cobranças para lojas' }
+            ]
+        },
+        apis: ['./routes/developerApi.js']
+    });
+
+    app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec, {
+        customSiteTitle: 'Bradicoin API Docs'
+    }));
+    logger.info('📚 Swagger disponível em /api/docs');
+} catch (err) {
+    logger.warn(`⚠️ Swagger não carregado (rode: npm i swagger-ui-express swagger-jsdoc) — ${err.message}`);
+}
+
+// ============================================
 // HEALTH CHECK
 // ============================================
 app.get('/health', (req, res) => {
@@ -434,14 +456,13 @@ app.get('/health/detailed', asyncHandler(async (req, res) => {
         timestamp: new Date().toISOString(),
         uptime: Math.floor(process.uptime()),
         ...(IS_PROD ? {} : {
-            version: process.env.npm_package_version || '4.3.0',
+            version: process.env.npm_package_version || '4.4.0',
             environment: process.env.NODE_ENV || 'development'
         }),
         blockchain: info
     });
 }));
 
-// Diagnóstico interno dos guards: só admin
 app.get('/health/defense', authenticate, requireAdmin, (req, res) => {
     try {
         const tail = (blockchain.chain || []).slice(-50);
@@ -477,7 +498,7 @@ app.get('/health/defense', authenticate, requireAdmin, (req, res) => {
 });
 
 // ============================================
-// 📜 EXPLORER — rotas públicas (dados reais)
+// 📜 EXPLORER — rotas públicas
 // ============================================
 app.get('/api/explorer/transactions', asyncHandler(async (req, res) => {
     const limit = intParam(req.query.limit, 20, 1, 100);
@@ -529,9 +550,7 @@ app.get('/api/explorer/stats', asyncHandler(async (req, res) => {
             const state = priceEngine.getPriceState();
             currentPrice = state.currentPrice;
             basePrice = state.basePrice;
-        } catch (_) {
-            // indisponível: devolve null em vez de inventar
-        }
+        } catch (_) {}
 
         return {
             blockHeight: chainInfo.totalBlocks || 0,
@@ -562,8 +581,8 @@ function formatValidator(v) {
         publicKey: v.address,
         stake: v.stake || 0,
         blocksMined: v.blocksProposed || 0,
-        uptime: null,          // não inventamos uptime
-        commission: null,      // não inventamos comissão
+        uptime: null,
+        commission: null,
         status: v.active === false ? 'inactive' : 'active',
         firstSeen: v.joined || null,
         lastBlock: v.lastBlock ?? null,
@@ -575,7 +594,6 @@ app.get('/api/validator/list', asyncHandler(async (req, res) => {
     let validators = (await validatorModule.getValidators(100)).map(formatValidator);
     let source = 'registry';
 
-    // Sem validadores registrados: deriva da chain real (mineradores e stakes)
     if (validators.length === 0) {
         source = 'chain';
         const blocks = await BlockModel.find()
@@ -628,7 +646,6 @@ app.get('/api/validator/list', asyncHandler(async (req, res) => {
     });
 }));
 
-// Registro de validador (admin). Agora trava o stake de verdade via validator.js
 app.post(
     '/api/validator/register',
     authenticate,
@@ -688,7 +705,6 @@ app.post(
     authenticate,
     requireAdmin,
     asyncHandler(async (req, res) => {
-        // Só aceita os 4 campos conhecidos, todos números finitos >= 0
         const input = {};
         for (const key of ['tx24h', 'stakingAmount', 'newWallets', 'burnedAmount']) {
             const n = Number(req.body?.[key]);
@@ -713,7 +729,7 @@ app.post(
 );
 
 // ============================================
-// 📊 LISTAS PÚBLICAS (token / nft) — antes dos routers
+// 📊 LISTAS PÚBLICAS (token / nft)
 // ============================================
 function publicListRoute(modelPath, label) {
     return asyncHandler(async (req, res) => {
@@ -735,7 +751,7 @@ app.get('/api/v1/token/list', publicListRoute('./models/Token', 'tokens'));
 app.get('/api/v1/nft/list', publicListRoute('./models/NFT', 'NFTs'));
 
 // ============================================
-// 🛒 BUY — valida BUY_MASTER_SEED ANTES de montar as rotas
+// 🛒 BUY — valida BUY_MASTER_SEED
 // ============================================
 let buyEnabled = false;
 try {
@@ -763,9 +779,17 @@ app.use('/api/v1/airdrop', airdropRouter);
 app.use('/api/v1/governance', governanceRoutes);
 app.use('/api/atomic-swap', swapLimiter, atomicSwapRoutes);
 
-// 🔐 Tudo em /api/v1/admin/* exige admin, em um único ponto
+// 🔑 Developer API (apps + payments)
+app.use('/api/v1', developerApiRoutes);
+
+// 🔐 Admin gate único
 app.use('/api/v1/admin', authenticate, requireAdmin);
 app.use('/api/v1/admin/airdrop', adminAirdropRouter);
+
+// 🔑 Admin de apps (herda o gate acima)
+app.get('/api/v1/admin/apps',              developerController.listAppsAdmin);
+app.post('/api/v1/admin/apps/:id/rotate',  developerController.rotateSecret);
+app.delete('/api/v1/admin/apps/:id',       developerController.revokeApp);
 
 if (buyEnabled) {
     app.use('/api/v1/buy', buyLimiter, require('./routes/buy'));
@@ -774,7 +798,7 @@ if (buyEnabled) {
         res.status(503).json({ success: false, error: 'Compra temporariamente indisponível' }));
 }
 
-// Aliases sem /v1 (compatibilidade com o frontend público)
+// Aliases sem /v1
 app.use('/api/wallet', walletRoutes);
 app.use('/api/transaction', txLimiter, transactionRoutes);
 app.use('/api/token', tokenRoutes);
@@ -783,7 +807,7 @@ app.use('/api/nft', nftRoutes);
 logger.info('✅ Rotas da API registradas');
 
 // ============================================
-// 📊 NETWORK STATS (cache de 15s, sem estouro)
+// 📊 NETWORK STATS
 // ============================================
 async function buildNetworkStats() {
     const now = Date.now();
@@ -829,21 +853,18 @@ async function buildNetworkStats() {
     const blocksPerMin = avgBlockTime > 0 ? 60 / avgBlockTime : 0;
     const tps = tx24h / 86400;
 
-    // Supply
     let minedSupply = 0;
-    try { minedSupply = explorer.calculateTotalSupply() || 0; } catch (_) { /* mantém 0 */ }
+    try { minedSupply = explorer.calculateTotalSupply() || 0; } catch (_) {}
 
     const locked = reserveDoc ? Number.parseFloat(reserveDoc.balance.toString()) : 0;
     const staked = Number(stakingStats.totalStaked || 0);
     const burned = 0;
     const circulating = Math.max(0, minedSupply - locked - burned);
 
-    // Preço de referência
     const currentPrice = priceState?.currentPrice || 0;
     const basePrice = priceState?.basePrice || 0;
     const maxPrice = priceState?.maxPrice || currentPrice * 1.5;
 
-    // Descentralização (HHI) e saúde da rede
     let decentralization = 0;
     let networkHealth = 0;
     try {
@@ -863,7 +884,7 @@ async function buildNetworkStats() {
         const orphanPenalty = Math.min(20, (chainInfo.orphanPoolSize || 0) * 2);
         const decPenalty = (100 - decentralization) / 5;
         networkHealth = Math.max(0, Math.round((100 - pendingPenalty - orphanPenalty - decPenalty) * 10) / 10);
-    } catch (_) { /* mantém 0 */ }
+    } catch (_) {}
 
     const feesToday = feesAgg[0]?.total || 0;
     const tx24hCount = feesAgg[0]?.count || tx24h;
@@ -929,20 +950,20 @@ app.get('/api/network/stats', asyncHandler(async (req, res) => {
 app.get('/api/network/supply', asyncHandler(async (req, res) => {
     const { value } = await cached('network:supply', 15_000, async () => {
         let mined = 0;
-        try { mined = explorer.calculateTotalSupply() || 0; } catch (_) { /* 0 */ }
+        try { mined = explorer.calculateTotalSupply() || 0; } catch (_) {}
 
         let reserve = 0;
         try {
             const { ReserveModel } = require('./models/Reserve');
             const r = await ReserveModel.getReserve();
             reserve = Number.parseFloat(r.balance.toString());
-        } catch (_) { /* 0 */ }
+        } catch (_) {}
 
         let stakedTotal = 0;
         try {
             const s = await staking.getStakingStats();
             stakedTotal = s.totalStaked || 0;
-        } catch (_) { /* 0 */ }
+        } catch (_) {}
 
         return {
             maxSupply: MAX_SUPPLY,
@@ -964,7 +985,7 @@ app.get('/api/explorer/rich-list', asyncHandler(async (req, res) => {
 }));
 
 // ============================================
-// ROTAS DE ADMIN (o gate authenticate+requireAdmin já vale para /api/v1/admin/*)
+// ROTAS DE ADMIN — RESERVE
 // ============================================
 app.post(
     '/api/v1/admin/reserve/send',
@@ -1030,7 +1051,7 @@ const wsByIp = new Map();
 
 function clientIp(socket) {
     const xff = socket.handshake.headers['x-forwarded-for'];
-    if (xff) return String(xff).split(',').pop().trim();   // IP adicionado pelo proxy
+    if (xff) return String(xff).split(',').pop().trim();
     return socket.handshake.address;
 }
 
@@ -1052,7 +1073,6 @@ io.on('connection', async (socket) => {
         logger.error('Erro ao enviar init WS:', error);
     }
 
-    // ✅ NOVO: envia o contador de carteiras ao conectar
     try {
         const count = await WalletModel.countDocuments({});
         socket.emit('walletCountUpdated', { count });
@@ -1076,7 +1096,6 @@ app.use(express.static(path.join(__dirname, 'public'), {
     etag: true
 }));
 
-// Qualquer rota que não seja /api cai no index.html
 app.get(/^\/(?!api(\/|$)).*/, (req, res, next) => {
     res.sendFile(path.join(__dirname, 'public', 'index.html'), (err) => {
         if (err) next();
@@ -1193,7 +1212,7 @@ function startAutoMining() {
 }
 
 // ============================================
-// 💰 AUTO-RECALCULADOR DE PREÇO (5 min)
+// 💰 AUTO-RECALCULADOR DE PREÇO
 // ============================================
 let priceInterval = null;
 
@@ -1231,7 +1250,7 @@ function startCheckpointing() {
             const chain = blockchain.chain || [];
             const head = chain[chain.length - 1];
             if (!head || head.index % 100 !== 0) return;
-            if (head.index === lastCheckpointHeight) return;   // não repete no mesmo bloco
+            if (head.index === lastCheckpointHeight) return;
 
             const root = crypto.createHash('sha256')
                 .update(JSON.stringify(head.state || head.stateRoot || { index: head.index }))
@@ -1278,7 +1297,6 @@ async function initialize() {
         await transactions.initialize();
         await validatorModule.initialize();
 
-        // 🌐 P2P — opcional (P2P_ENABLED=false desativa)
         if (process.env.P2P_ENABLED !== 'false') {
             try {
                 const { startP2P } = require('./p2p');
@@ -1296,7 +1314,6 @@ async function initialize() {
             logger.warn('⚠️ P2P desativado (P2P_ENABLED=false)');
         }
 
-        // 📡 SwapGossip (só com P2P ativo)
         if (p2pNode) {
             try {
                 const { initGossip, orderBook } = require('./atomic-swap/negotiation');
@@ -1329,7 +1346,6 @@ async function initialize() {
         startAutoPriceUpdate();
         startCheckpointing();
 
-        // 💰 BUY — workers de crédito
         if (buyEnabled) {
             try {
                 const creditWorker = require('./services/buy/creditWorker');
@@ -1347,6 +1363,8 @@ async function initialize() {
             logger.info('✅ BradiChain rodando!');
             logger.info(`📍 API: ${APP_URL}`);
             logger.info(`💚 Health: ${APP_URL}/health`);
+            logger.info(`📚 Swagger: ${APP_URL}/api/docs`);
+            logger.info(`🔑 Developer API: ${APP_URL}/api/v1/apps`);
             logger.info(`🌐 CORS: ${ALLOWED_ORIGINS.join(', ')}`);
             logger.info('════════════════════════════════════════');
         });
@@ -1365,7 +1383,6 @@ process.on('unhandledRejection', (reason) => {
 
 process.on('uncaughtException', (error) => {
     logger.error('❌ Uncaught Exception:', error);
-    // Estado indefinido: sempre encerra (o gerenciador de processos reinicia)
     process.exit(1);
 });
 
