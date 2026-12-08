@@ -15,6 +15,9 @@ const TransactionModel = require('./models/Transaction');
 const WalletModel = require('./models/Wallet');
 const wallet = require('./wallet');
 const blockchain = require('./blockchain');
+const Payment = require('./models/Payment');
+const DeveloperApp = require('./models/DeveloperApp');
+const { deliverWebhook } = require('./services/webhookService');
 
 // ============================================
 // CONSTANTES
@@ -483,6 +486,87 @@ async function getTransactionStats() {
 }
 
 // ============================================
+// 🔔 WEBHOOK — Notifica lojas quando pagamento confirma
+// ============================================
+async function notifyPaymentConfirmed(transaction, blockIndex) {
+    try {
+        if (!transaction || !transaction.to) return;
+
+        // Busca cobrança pendente para o destinatário
+        const payment = await Payment.findOne({
+            toAddress: transaction.to,
+            status: 'pending'
+        });
+
+        if (!payment) return; // não era cobrança de loja, é transferência normal
+
+        // Confere se o valor bate (evita confundir tx de outra pessoa)
+        const txAmountUnits = decimalToUnits(transaction.amount);
+        const paymentAmountUnits = parseUnits(payment.amount, 'amount', false).units;
+        if (txAmountUnits < paymentAmountUnits) {
+            console.log(`⚠️ TX ${transaction.hash.substring(0, 12)} tem valor menor que a cobrança ${payment.paymentId}`);
+            return;
+        }
+
+        // Marca como confirmado (idempotência atômica)
+        const updated = await Payment.findOneAndUpdate(
+            { _id: payment._id, status: 'pending' },
+            {
+                $set: {
+                    status: 'confirmed',
+                    txHash: transaction.hash,
+                    fromAddress: transaction.from || null,
+                    confirmations: 1,
+                    confirmedAt: new Date()
+                }
+            },
+            { new: true }
+        );
+
+        if (!updated) {
+            console.log(`ℹ️ Cobrança ${payment.paymentId} já havia sido confirmada`);
+            return;
+        }
+
+        console.log(`✅ Cobrança confirmada: ${payment.paymentId} (tx: ${transaction.hash.substring(0, 12)}...)`);
+
+        // Dispara webhook para a loja
+        const app = await DeveloperApp.findById(payment.appId).lean();
+        const webhookUrl = payment.callbackUrl || app?.webhookUrl;
+        const webhookSecret = app?.webhookSecret;
+
+        if (webhookUrl && webhookSecret) {
+            const result = await deliverWebhook(webhookUrl, webhookSecret, {
+                event: 'payment.confirmed',
+                data: {
+                    id: payment.paymentId,
+                    amount: payment.amount,
+                    currency: payment.currency,
+                    toAddress: payment.toAddress,
+                    fromAddress: transaction.from || null,
+                    orderId: payment.orderId || null,
+                    txHash: transaction.hash,
+                    blockIndex,
+                    confirmations: 1,
+                    confirmedAt: updated.confirmedAt
+                }
+            });
+
+            if (result.ok) {
+                console.log(`🔔 Webhook entregue (${result.status}): ${webhookUrl}`);
+            } else {
+                console.warn(`⚠️ Webhook falhou (${result.reason}): ${webhookUrl}`);
+            }
+        } else if (webhookUrl) {
+            console.warn(`⚠️ Cobrança ${payment.paymentId}: app sem webhookSecret`);
+        }
+    } catch (err) {
+        // Nunca deixa o webhook quebrar a confirmação on-chain
+        console.error('❌ Erro em notifyPaymentConfirmed:', err.message);
+    }
+}
+
+// ============================================
 // MINERADOR (uso interno)
 // ============================================
 async function confirmTransaction(hash, blockIndex, blockHash) {
@@ -490,11 +574,21 @@ async function confirmTransaction(hash, blockIndex, blockHash) {
     if (!Number.isSafeInteger(blockIndex) || blockIndex < 0) throw new TxError('blockIndex inválido');
     if (typeof blockHash !== 'string' || !/^[a-f0-9]{64}$/i.test(blockHash)) throw new TxError('blockHash inválido');
 
-    return TransactionModel.findOneAndUpdate(
+    const tx = await TransactionModel.findOneAndUpdate(
         { hash: h, status: 'pending' },
         { $set: { status: 'confirmed', blockIndex, blockHash, confirmations: 1 } },
         { new: true }
     );
+
+    // 🔔 Dispara webhook para lojas (só se de fato virou 'confirmed' agora)
+    if (tx) {
+        // Roda em background pra não bloquear a mineração
+        notifyPaymentConfirmed(tx, blockIndex).catch((err) =>
+            console.error('❌ Erro no notifyPaymentConfirmed:', err.message)
+        );
+    }
+
+    return tx;
 }
 
 async function failTransaction(hash, reason) {
@@ -775,6 +869,28 @@ async function creditPurchase({ orderId, toAddress, amount }) {
 }
 
 // ============================================
+// 🕐 EXPIRAÇÃO — Marca cobranças pendentes antigas como expiradas
+// ============================================
+async function expireStalePayments() {
+    try {
+        const result = await Payment.updateMany(
+            {
+                status: 'pending',
+                expiresAt: { $lt: new Date() }
+            },
+            {
+                $set: { status: 'expired' }
+            }
+        );
+        if (result.modifiedCount > 0) {
+            console.log(`🕐 ${result.modifiedCount} cobranças expiradas`);
+        }
+    } catch (err) {
+        console.error('❌ Erro em expireStalePayments:', err.message);
+    }
+}
+
+// ============================================
 // EXPORTS
 // ============================================
 module.exports = {
@@ -791,5 +907,6 @@ module.exports = {
     confirmTransaction,
     failTransaction,
     creditAirdrop,
-    creditPurchase
+    creditPurchase,
+    expireStalePayments
 };
